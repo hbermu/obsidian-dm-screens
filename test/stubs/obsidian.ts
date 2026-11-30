@@ -3,8 +3,22 @@
 export class Plugin {}
 export class ItemView {}
 export class WorkspaceLeaf {}
+type KeymapListener = (evt: KeyboardEvent, ctx: unknown) => unknown;
+export class Scope {
+  keys: Array<{ modifiers: string[] | null; key: string | null; func: KeymapListener }> = [];
+  constructor(public parent?: Scope) {}
+  register(modifiers: string[] | null, key: string | null, func: KeymapListener) {
+    const handler = { modifiers, key, func };
+    this.keys.push(handler);
+    return handler;
+  }
+  unregister(handler: { func: KeymapListener }): void {
+    this.keys = this.keys.filter((k) => k !== handler);
+  }
+}
 export class Modal {
   app: unknown;
+  scope = new Scope();
   modalEl: HTMLElement;
   titleEl: HTMLElement;
   contentEl: HTMLElement;

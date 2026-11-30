@@ -1,4 +1,4 @@
-import { App, Modal, Notice } from "obsidian";
+import { App, Modal, Notice, Scope } from "obsidian";
 import { unzipSync } from "fflate/browser";
 import type DmScreenPlugin from "../main";
 import type { MapScreenPanel, ActiveMap } from "./MapScreenPanel";
@@ -18,6 +18,7 @@ type EditorMode = "fog" | "walls";
 type WallsTool = "select" | "wall" | "door" | "erase" | "toggle" | "rect";
 
 const SELECTION_COLOR = "#9ad4ff";
+const WALL_HISTORY_LIMIT = 100;
 
 export class MapFogModal extends Modal {
   private tool: FogTool = "brush";
@@ -56,6 +57,12 @@ export class MapFogModal extends Modal {
   // without picking the file again.
   private lastImport: { result: WallImportResult; label: string; rotation: MapRotation } | null = null;
   private cancelWallKeys: (() => void) | null = null;
+  // Every walls list the editor replaced, newest last; redo holds what undo
+  // stepped back from until the next edit.
+  private wallUndo: MapWall[][] = [];
+  private wallRedo: MapWall[][] = [];
+  private syncWallTool: (() => void) | null = null;
+  private escapeScope: Scope | null = null;
 
   constructor(
     app: App,
@@ -219,15 +226,9 @@ export class MapFogModal extends Modal {
       };
       for (const [t, label] of [["select", "Select"], ["wall", "Wall"], ["door", "Door"], ["erase", "Erase"], ["toggle", "Toggle door"], ["rect", "Rect"]] as [WallsTool, string][]) {
         wallToolBtns[t] = barEl.createEl("button", { text: label });
-        wallToolBtns[t].addEventListener("click", () => {
-          this.wallsTool = t;
-          // end any chain when switching tool
-          this.chainAnchor = null;
-          this.clearSelection();
-          syncActive();
-          redraw();
-        });
+        wallToolBtns[t].addEventListener("click", () => this.useWallsTool(t));
       }
+      this.syncWallTool = syncActive;
       syncActive();
 
       const snapLabel = barEl.createEl("label");
@@ -274,14 +275,16 @@ export class MapFogModal extends Modal {
       });
 
       const selRow = barEl.createDiv("dm-fog-selection-row");
-      selRow.createSpan({ text: "Selection", cls: "dm-status-detail" });
-      const selBtns: Array<{ el: HTMLButtonElement; needsSelection: boolean }> = [];
-      const selAction = (label: string, title: string, run: () => void, needsSelection = true) => {
+      const selBtns: Array<{ el: HTMLButtonElement; enabled: () => boolean }> = [];
+      const selAction = (label: string, title: string, run: () => void, enabled = () => this.wallSelection.size > 0) => {
         const btn = selRow.createEl("button", { text: label });
         btn.title = title;
         btn.addEventListener("click", run);
-        selBtns.push({ el: btn, needsSelection });
+        selBtns.push({ el: btn, enabled });
       };
+      selAction("\u21b6", "Undo (Ctrl/Cmd+Z)", () => this.undoWalls(), () => this.wallUndo.length > 0);
+      selAction("\u21b7", "Redo (Ctrl/Cmd+Shift+Z)", () => this.redoWalls(), () => this.wallRedo.length > 0);
+      selRow.createSpan({ text: "Selection", cls: "dm-status-detail" });
       selAction("\u27f2", "Rotate the selection 90\u00b0 counter-clockwise", () => this.rotateSelection(270));
       selAction("\u27f3", "Rotate the selection 90\u00b0 clockwise", () => this.rotateSelection(90));
       selAction("To door", "Make every selected segment a closed door", () =>
@@ -294,7 +297,7 @@ export class MapFogModal extends Modal {
         })
       );
       selAction("Copy", "Copy the selection (Ctrl/Cmd+C)", () => this.copySelection());
-      selAction("Paste", "Paste the copied walls (Ctrl/Cmd+V)", () => this.pasteWalls(), false);
+      selAction("Paste", "Paste the copied walls (Ctrl/Cmd+V)", () => this.pasteWalls(), () => this.panel.wallClipboard.length > 0);
       selAction("Delete", "Delete the selection (Delete)", () => this.deleteSelection());
 
       const rotateImportBtn = barEl.createEl("button");
@@ -304,7 +307,7 @@ export class MapFogModal extends Modal {
         if (!imported) return;
         imported.rotation = ((imported.rotation + 90) % 360) as MapRotation;
         this.clearSelection();
-        this.walls = this.panel.importWalls(imported.result, imported.label, imported.rotation);
+        this.setWalls(this.panel.importWalls(imported.result, imported.label, imported.rotation), false);
         this.syncSelectionUi?.();
         this.redrawOverlay?.();
       });
@@ -312,9 +315,7 @@ export class MapFogModal extends Modal {
       this.syncSelectionUi = () => {
         const count = this.wallSelection.size;
         selRow.toggleClass("dm-fog-has-selection", count > 0);
-        for (const { el, needsSelection } of selBtns) {
-          el.disabled = needsSelection ? count === 0 : this.panel.wallClipboard.length === 0;
-        }
+        for (const { el, enabled } of selBtns) el.disabled = !enabled();
         rotateImportBtn.style.display = this.lastImport ? "" : "none";
         rotateImportBtn.textContent = `Rotate import: ${this.lastImport?.rotation ?? 0}\u00b0`;
       };
@@ -335,6 +336,7 @@ export class MapFogModal extends Modal {
       overlay.replaceWith(newOverlay);
       bar.empty();
       this.syncSelectionUi = null;
+      this.syncWallTool = null;
       if (mode === "fog") {
         renderFogToolbar(bar);
       } else {
@@ -360,17 +362,32 @@ export class MapFogModal extends Modal {
         this.deleteSelection();
         return;
       }
-      if (!(ev.ctrlKey || ev.metaKey)) return;
-      if (ev.key === "c" || ev.key === "C") {
-        ev.preventDefault();
-        this.copySelection();
-      } else if (ev.key === "v" || ev.key === "V") {
-        ev.preventDefault();
-        this.pasteWalls();
-      }
+      if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
+      const shortcuts: Record<string, () => void> = {
+        z: () => (ev.shiftKey ? this.redoWalls() : this.undoWalls()),
+        y: () => this.redoWalls(),
+        c: () => this.copySelection(),
+        x: () => this.cutSelection(),
+        v: () => this.pasteWalls(),
+        d: () => this.duplicateSelection(),
+        a: () => this.selectAllWalls(),
+      };
+      const run = shortcuts[ev.key.toLowerCase()];
+      if (!run) return;
+      ev.preventDefault();
+      run();
     };
     document.addEventListener("keydown", onKeyDown);
     this.cancelWallKeys = () => document.removeEventListener("keydown", onKeyDown);
+
+    // Obsidian's keymap closes the modal on Escape before a document listener
+    // would see the key, so the editor's own scope goes on top of the modal's.
+    this.escapeScope = new Scope(this.scope);
+    this.escapeScope.register([], "Escape", () => {
+      this.escape();
+      return false;
+    });
+    this.app.keymap.pushScope(this.escapeScope);
 
     fogTabBtn.addEventListener("click", () => switchTab("fog"));
     wallsTabBtn.addEventListener("click", () => switchTab("walls"));
@@ -444,19 +461,86 @@ export class MapFogModal extends Modal {
     this.syncSelectionUi?.();
   }
 
+  private useWallsTool(tool: WallsTool) {
+    this.wallsTool = tool;
+    this.endDrafts();
+    this.clearSelection();
+    this.syncWallTool?.();
+    this.redrawOverlay?.();
+  }
+
+  private endDrafts(): boolean {
+    const drafting = !!(this.chainAnchor || this.rectAnchor || this.marqueeAnchor || this.wallSelectionDrag);
+    this.cleanupDrag?.();
+    this.cleanupDrag = null;
+    this.chainAnchor = null;
+    this.rectAnchor = null;
+    this.marqueeAnchor = null;
+    this.wallSelectionDrag = null;
+    return drafting;
+  }
+
+  // One step back at a time: a draft in progress, then the selection, then
+  // the editor itself.
+  private escape() {
+    if (this.editorMode === "walls") {
+      if (this.endDrafts()) {
+        this.redrawOverlay?.();
+        return;
+      }
+      if (this.wallSelection.size > 0) {
+        this.clearSelection();
+        this.redrawOverlay?.();
+        return;
+      }
+    }
+    this.close();
+  }
+
+  // The one place the walls list is replaced, so every edit is one undo step.
+  // An import has already written through `panel.importWalls`.
+  private setWalls(next: MapWall[], commit = true) {
+    this.wallUndo.push(this.walls);
+    if (this.wallUndo.length > WALL_HISTORY_LIMIT) this.wallUndo.shift();
+    this.wallRedo = [];
+    this.walls = next;
+    if (commit) void this.panel.commitWalls([...next]);
+    this.syncSelectionUi?.();
+  }
+
+  private stepHistory(from: MapWall[][], to: MapWall[][]) {
+    const previous = from.pop();
+    if (!previous) return;
+    to.push(this.walls);
+    this.walls = previous;
+    this.endDrafts();
+    this.clearSelection();
+    void this.panel.commitWalls([...previous]);
+    this.redrawOverlay?.();
+  }
+
+  private undoWalls() {
+    this.stepHistory(this.wallUndo, this.wallRedo);
+  }
+
+  private redoWalls() {
+    this.stepHistory(this.wallRedo, this.wallUndo);
+  }
+
   // Every group edit rebuilds the wall objects, so the selection is rebuilt
   // from the replacements the mapper returns.
   private editSelection(edit: (w: MapWall) => MapWall) {
     if (this.wallSelection.size === 0) return;
     const next = new Set<MapWall>();
-    this.walls = this.walls.map((w) => {
-      if (!this.wallSelection.has(w)) return w;
-      const replacement = edit(w);
-      next.add(replacement);
-      return replacement;
-    });
+    this.setWalls(
+      this.walls.map((w) => {
+        if (!this.wallSelection.has(w)) return w;
+        const replacement = edit(w);
+        next.add(replacement);
+        return replacement;
+      })
+    );
     this.wallSelection = next;
-    void this.panel.commitWalls([...this.walls]);
     this.syncSelectionUi?.();
     this.redrawOverlay?.();
   }
@@ -510,9 +594,20 @@ export class MapFogModal extends Modal {
 
   private deleteSelection() {
     if (this.wallSelection.size === 0) return;
-    this.walls = this.walls.filter((w) => !this.wallSelection.has(w));
-    void this.panel.commitWalls([...this.walls]);
+    this.setWalls(this.walls.filter((w) => !this.wallSelection.has(w)));
     this.clearSelection();
+    this.redrawOverlay?.();
+  }
+
+  private cutSelection() {
+    this.copySelection();
+    this.deleteSelection();
+  }
+
+  private selectAllWalls() {
+    if (this.wallsTool !== "select") this.useWallsTool("select");
+    this.wallSelection = new Set(this.walls);
+    this.syncSelectionUi?.();
     this.redrawOverlay?.();
   }
 
@@ -523,25 +618,34 @@ export class MapFogModal extends Modal {
     this.syncSelectionUi?.();
   }
 
-  // The pasted copy lands half a square off its source so it is visible and
-  // grabbable where the original sits.
   private pasteWalls() {
     const clipboard = this.panel.wallClipboard;
     if (clipboard.length === 0) return;
+    const pasted = this.placeCopies(clipboard);
+    this.panel.wallClipboard = pasted.map((w) => ({ ...w }));
+  }
+
+  private duplicateSelection() {
+    if (this.wallSelection.size === 0) return;
+    this.placeCopies([...this.wallSelection]);
+  }
+
+  // A copy lands half a square off its source so it is visible and grabbable
+  // where the original sits, and is left selected.
+  private placeCopies(source: MapWall[]): MapWall[] {
     const offset = this.panel.state.pxPerSquare / 2;
-    const pasted = clipboard.map((w) => ({
+    const copies = source.map((w) => ({
       ...w,
       x1: w.x1 + offset,
       y1: w.y1 + offset,
       x2: w.x2 + offset,
       y2: w.y2 + offset,
     }));
-    this.walls = [...this.walls, ...pasted];
-    void this.panel.commitWalls([...this.walls]);
-    this.wallSelection = new Set(pasted);
-    this.panel.wallClipboard = pasted.map((w) => ({ ...w }));
+    this.setWalls([...this.walls, ...copies]);
+    this.wallSelection = new Set(copies);
     this.syncSelectionUi?.();
     this.redrawOverlay?.();
+    return copies;
   }
 
   private ctx(): CanvasRenderingContext2D {
@@ -800,8 +904,7 @@ export class MapFogModal extends Modal {
           { x1: maxX, y1: maxY, x2: minX, y2: maxY },
           { x1: minX, y1: maxY, x2: minX, y2: minY },
         ];
-        this.walls = [...this.walls, ...newWalls];
-        void this.panel.commitWalls([...this.walls]);
+        this.setWalls([...this.walls, ...newWalls]);
         redraw();
       };
       const stop = trackTapOrDrag(e, { onMove, onEnd: onUp, intent: "stroke" });
@@ -950,8 +1053,7 @@ export class MapFogModal extends Modal {
           y2: nat.y,
           ...(this.wallsTool === "door" ? { door: true, open: false } : {}),
         };
-        this.walls = [...this.walls, wall];
-        void this.panel.commitWalls([...this.walls]);
+        this.setWalls([...this.walls, wall]);
       }
       this.chainAnchor = nat;
       redraw();
@@ -976,16 +1078,14 @@ export class MapFogModal extends Modal {
     if (this.wallsTool === "erase") {
       const hit = nearest(() => true);
       if (!hit) return;
-      this.walls = this.walls.filter((w) => w !== hit);
-      void this.panel.commitWalls([...this.walls]);
+      this.setWalls(this.walls.filter((w) => w !== hit));
       redraw();
       return;
     }
 
     const door = nearest((w) => !!w.door);
     if (!door) return;
-    this.walls = this.walls.map((w) => (w === door ? { ...w, open: !w.open } : w));
-    void this.panel.commitWalls([...this.walls]);
+    this.setWalls(this.walls.map((w) => (w === door ? { ...w, open: !w.open } : w)));
     redraw();
   }
 
@@ -999,7 +1099,7 @@ export class MapFogModal extends Modal {
     }
     this.lastImport = { result: parsed, label: "UVTT file", rotation: 0 };
     this.clearSelection();
-    this.walls = this.panel.importWalls(parsed, "UVTT file");
+    this.setWalls(this.panel.importWalls(parsed, "UVTT file"), false);
     this.syncSelectionUi?.();
     this.redrawOverlay?.();
   }
@@ -1021,7 +1121,7 @@ export class MapFogModal extends Modal {
     const label = `Foundry file "${scene.name}"`;
     this.lastImport = { result: sceneImportResult(scene), label, rotation: 0 };
     this.clearSelection();
-    this.walls = this.panel.importWalls(this.lastImport.result, label);
+    this.setWalls(this.panel.importWalls(this.lastImport.result, label), false);
     this.syncSelectionUi?.();
     this.redrawOverlay?.();
   }
@@ -1042,6 +1142,11 @@ export class MapFogModal extends Modal {
     this.cancelChainLongPress = null;
     this.cancelWallKeys?.();
     this.cancelWallKeys = null;
+    if (this.escapeScope) this.app.keymap.popScope(this.escapeScope);
+    this.escapeScope = null;
+    this.wallUndo = [];
+    this.wallRedo = [];
+    this.syncWallTool = null;
     this.wallSelection.clear();
     this.marqueeAnchor = null;
     this.wallSelectionDrag = null;

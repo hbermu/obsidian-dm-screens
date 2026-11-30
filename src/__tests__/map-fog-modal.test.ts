@@ -7,6 +7,7 @@ import { MapFogModal } from "../views/MapFogModal";
 import { fogCanvasSize } from "../map/fog";
 import { MapScreenPanel, type ActiveMap } from "../views/MapScreenPanel";
 import type { MapWall } from "../map/types";
+import { Scope } from "obsidian";
 
 // Map dimensions: 1000×750 natural pixels; fog canvas: 1024×768
 const MAP_W = 1000;
@@ -60,7 +61,16 @@ function polyfillHTMLElement() {
 }
 
 // ---- Stubs ----
-const appStub = { vault: { adapter: { getResourcePath: () => null as null } } };
+// The keymap keeps its scopes as a stack, so a test presses a key by running
+// the handler of the scope on top.
+const scopeStack: Scope[] = [];
+const appStub = {
+  vault: { adapter: { getResourcePath: () => null as null } },
+  keymap: {
+    pushScope: (scope: Scope) => scopeStack.push(scope),
+    popScope: (scope: Scope) => scopeStack.splice(scopeStack.indexOf(scope), 1),
+  },
+};
 // The modals resolve the map preview through the transport; no media in these tests.
 const transportStub = { displayUrl: () => null as null };
 
@@ -1232,5 +1242,150 @@ describe("MapFogModal Walls tab — Select tool", () => {
     panel.commitWalls.mockClear();
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true }));
     expect(panel.commitWalls).not.toHaveBeenCalled();
+  });
+
+  const key = (k: string, init: KeyboardEventInit = {}) =>
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true, ...init }));
+
+  function pressEscape() {
+    // The stub Scope (test/stubs/obsidian.ts) keeps its handlers in `keys`.
+    const top = scopeStack[scopeStack.length - 1] as unknown as {
+      keys: Array<{ key: string | null; func: (evt: KeyboardEvent, ctx: unknown) => unknown }>;
+    };
+    const handler = top.keys.find((k) => k.key === "Escape")!;
+    return handler.func(new KeyboardEvent("keydown", { key: "Escape" }), {});
+  }
+
+  it("Ctrl+Z undoes a delete and Ctrl+Shift+Z redoes it", () => {
+    const { modal, overlay, panel } = openWalls([left, right]);
+    marquee(overlay, 50, 50, 300, 300);
+    key("Delete");
+    expect(lastCommit(panel)).toEqual([right]);
+
+    key("z", { ctrlKey: true });
+    expect(lastCommit(panel)).toEqual([left, right]);
+    key("Z", { ctrlKey: true, shiftKey: true });
+    expect(lastCommit(panel)).toEqual([right]);
+    key("z", { metaKey: true });
+    key("y", { ctrlKey: true });
+    expect(lastCommit(panel)).toEqual([right]);
+
+    modal.onClose();
+  });
+
+  it("undo steps back one segment at a time and a new edit drops the redo", () => {
+    const panel = makePanelStub();
+    const { modal, contentEl } = openModal(panel);
+    findBtn(contentEl, "Walls").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    const overlay = modal.contentEl.querySelector(".dm-fog-overlay") as HTMLCanvasElement;
+    overlay.getBoundingClientRect = () => ({
+      left: 0, top: 0, width: FOG_W, height: FOG_H,
+      right: FOG_W, bottom: FOG_H, x: 0, y: 0, toJSON: () => ({}),
+    });
+    fireMousedown(overlay, fog(100), fog(100));
+    fireMousedown(overlay, fog(200), fog(100));
+    fireMousedown(overlay, fog(200), fog(200));
+    expect(lastCommit(panel)).toHaveLength(2);
+
+    findBtn(contentEl, "\u21b6").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(lastCommit(panel)).toHaveLength(1);
+    findBtn(contentEl, "\u21b6").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(lastCommit(panel)).toEqual([]);
+    expect(findBtn(contentEl, "\u21b6").disabled).toBe(true);
+    expect(findBtn(contentEl, "\u21b7").disabled).toBe(false);
+
+    // Undo ended the chain, so this press is a fresh anchor and the next one
+    // a new segment — which discards the redo.
+    fireMousedown(overlay, fog(400), fog(400));
+    fireMousedown(overlay, fog(500), fog(400));
+    expect(lastCommit(panel)).toHaveLength(1);
+    expect(findBtn(contentEl, "\u21b7").disabled).toBe(true);
+
+    modal.onClose();
+  });
+
+  it("Ctrl+X fills the clipboard and deletes, Ctrl+D duplicates without touching the clipboard", () => {
+    const { modal, overlay, panel } = openWalls([left, right]);
+    marquee(overlay, 50, 50, 300, 300);
+    key("x", { ctrlKey: true });
+    expect(lastCommit(panel)).toEqual([right]);
+    expect(panel.wallClipboard).toEqual([left]);
+
+    marquee(overlay, 550, 550, 750, 650);
+    key("d", { metaKey: true });
+    const walls = lastCommit(panel);
+    expect(walls).toHaveLength(2);
+    expect(walls[1].x1).toBeCloseTo(right.x1 + 50, 5);
+    expect(panel.wallClipboard).toEqual([left]);
+
+    // The duplicate is the selection now, so Delete takes it and not the source.
+    key("Delete");
+    expect(lastCommit(panel)).toEqual([right]);
+
+    modal.onClose();
+  });
+
+  it("Cmd+A takes the Select tool and every wall", () => {
+    const panel = makePanelStub([left, right]);
+    const { modal, contentEl } = openModal(panel, [left, right]);
+    findBtn(contentEl, "Walls").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(findBtn(contentEl, "Select").classList.contains("dm-fog-active")).toBe(false);
+
+    key("a", { metaKey: true });
+    expect(findBtn(contentEl, "Select").classList.contains("dm-fog-active")).toBe(true);
+    key("Delete");
+    expect(lastCommit(panel)).toEqual([]);
+
+    modal.onClose();
+  });
+
+  it("shortcuts do nothing while the Fog tab shows", () => {
+    const panel = makePanelStub([left, right]);
+    const { modal } = openModal(panel, [left, right]);
+    key("a", { ctrlKey: true });
+    key("Delete");
+    key("z", { ctrlKey: true });
+    expect(panel.commitWalls).not.toHaveBeenCalled();
+
+    modal.onClose();
+  });
+
+  it("Escape puts the selection down first and closes the editor after", () => {
+    const { modal, overlay, panel } = openWalls([left, right]);
+    const closeSpy = vi.spyOn(modal, "close").mockImplementation(() => {});
+    marquee(overlay, 50, 50, 300, 300);
+
+    expect(pressEscape()).toBe(false);
+    expect(closeSpy).not.toHaveBeenCalled();
+    key("Delete");
+    expect(panel.commitWalls).not.toHaveBeenCalled();
+
+    pressEscape();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    const escapeScope = scopeStack[scopeStack.length - 1];
+    modal.onClose();
+    expect(scopeStack).not.toContain(escapeScope);
+  });
+
+  it("Escape ends a wall chain without closing", () => {
+    const panel = makePanelStub();
+    const { modal, contentEl } = openModal(panel);
+    const closeSpy = vi.spyOn(modal, "close").mockImplementation(() => {});
+    findBtn(contentEl, "Walls").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    const overlay = modal.contentEl.querySelector(".dm-fog-overlay") as HTMLCanvasElement;
+    overlay.getBoundingClientRect = () => ({
+      left: 0, top: 0, width: FOG_W, height: FOG_H,
+      right: FOG_W, bottom: FOG_H, x: 0, y: 0, toJSON: () => ({}),
+    });
+    fireMousedown(overlay, fog(100), fog(100));
+    pressEscape();
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // The chain is gone, so this press anchors rather than drawing a segment.
+    fireMousedown(overlay, fog(200), fog(100));
+    expect(panel.commitWalls).not.toHaveBeenCalled();
+
+    modal.onClose();
   });
 });

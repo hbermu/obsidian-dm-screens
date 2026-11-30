@@ -2432,6 +2432,16 @@
   height: 100%;
   cursor: crosshair;
 }
+/* Space held over a stage: the next drag pans it (`trackMousePan`), whatever
+   the tool or marker under the cursor would otherwise show. */
+.dm-stage-pan,
+.dm-stage-pan * {
+  cursor: grab !important;
+}
+.dm-stage-panning,
+.dm-stage-panning * {
+  cursor: grabbing !important;
+}
 
 .dm-fog-tabs {
   display: flex;
