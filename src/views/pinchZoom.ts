@@ -7,6 +7,8 @@
 // a door, so `onStart` lets the caller cancel whatever the single-finger path
 // had begun.
 
+import { trackPointerDrag } from "./pointerDrag";
+
 export interface StageView {
   zoom: number;
   offsetX: number;
@@ -166,6 +168,79 @@ export function trackWheelZoom(el: HTMLElement, opts: Omit<PinchOptions, "onStar
   return () => el.removeEventListener("wheel", wheel);
 }
 
+// A mouse has no second finger, so the zoomed stage pans on a middle-button
+// drag, or a plain drag while Space is held, as image editors do. The press is
+// taken in the capture phase and kept from the tool beneath, so a pan never
+// paints or places anything. Space is claimed only while the cursor is over
+// the stage, so it still types and presses buttons everywhere else.
+export function trackMousePan(el: HTMLElement, opts: Omit<PinchOptions, "onStart">): () => void {
+  let hovered = false;
+  let spaceHeld = false;
+  let stopDrag: (() => void) | null = null;
+  const typing = (target: EventTarget | null) =>
+    target instanceof HTMLElement && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable);
+  const holdSpace = (held: boolean) => {
+    spaceHeld = held;
+    el.classList.toggle("dm-stage-pan", held);
+  };
+  const keyDown = (e: KeyboardEvent) => {
+    if (e.code !== "Space" || !hovered || typing(e.target)) return;
+    e.preventDefault();
+    holdSpace(true);
+  };
+  // Released over a focused button, Space would click it after the pan.
+  const keyUp = (e: KeyboardEvent) => {
+    if (e.code !== "Space" || !spaceHeld) return;
+    e.preventDefault();
+    holdSpace(false);
+  };
+  const blur = () => holdSpace(false);
+  const move = (e: PointerEvent) => {
+    if (e.pointerType === "mouse") hovered = true;
+  };
+  const leave = (e: PointerEvent) => {
+    if (e.pointerType === "mouse") hovered = false;
+  };
+  const down = (e: PointerEvent) => {
+    if (e.pointerType !== "mouse") return;
+    if (e.button !== 1 && !(e.button === 0 && spaceHeld)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopDrag?.();
+    let lastX = e.clientX;
+    let lastY = e.clientY;
+    el.classList.add("dm-stage-panning");
+    stopDrag = trackPointerDrag(e, {
+      onMove: (m) => {
+        const { width, height } = opts.size();
+        opts.apply(panBy(opts.view(), m.clientX - lastX, m.clientY - lastY, width, height));
+        lastX = m.clientX;
+        lastY = m.clientY;
+      },
+      onRelease: () => {
+        el.classList.remove("dm-stage-panning");
+        stopDrag = null;
+      },
+    });
+  };
+  el.addEventListener("pointerdown", down, true);
+  el.addEventListener("pointermove", move);
+  el.addEventListener("pointerleave", leave);
+  document.addEventListener("keydown", keyDown);
+  document.addEventListener("keyup", keyUp);
+  window.addEventListener("blur", blur);
+  return () => {
+    stopDrag?.();
+    holdSpace(false);
+    el.removeEventListener("pointerdown", down, true);
+    el.removeEventListener("pointermove", move);
+    el.removeEventListener("pointerleave", leave);
+    document.removeEventListener("keydown", keyDown);
+    document.removeEventListener("keyup", keyUp);
+    window.removeEventListener("blur", blur);
+  };
+}
+
 export interface StageZoomOptions {
   stage: HTMLElement;
   // Reports the zoom and resets it to fit when pressed.
@@ -191,7 +266,9 @@ export function attachStageZoom(opts: StageZoomOptions): { apply: () => void; ca
     opts.render(view);
     opts.zoomBtn.textContent = `Zoom: ${Math.round(view.zoom * 100)}%`;
     opts.zoomBtn.title =
-      view.zoom > 1 ? "Click to fit the map to the stage" : "Pinch, or ctrl+wheel, to zoom in";
+      view.zoom > 1
+        ? "Click to fit the map to the stage. Drag with the middle button, or with Space held, to pan"
+        : "Pinch, or ctrl+wheel, to zoom in";
     opts.zoomBtn.toggleClass("dm-fog-active", view.zoom > 1);
   };
   const set = (view: StageView) => {
@@ -211,6 +288,7 @@ export function attachStageZoom(opts: StageZoomOptions): { apply: () => void; ca
       onStart: opts.onGestureStart,
     }),
     trackWheelZoom(opts.stage, { view: opts.view, apply: set, size: opts.size }),
+    trackMousePan(opts.stage, { view: opts.view, apply: set, size: opts.size }),
   ];
   return {
     apply,
