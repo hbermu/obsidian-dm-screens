@@ -206,9 +206,11 @@ describe("multi-image note picker", function () {
     await browser.executeObsidian(async ({ app }) => {
       const adapter = (app as any).vault.adapter;
       const bytes = await adapter.readBinary("attachments/map.png");
-      if (!(await adapter.exists("attachments/map2.png"))) await adapter.writeBinary("attachments/map2.png", bytes);
+      for (const name of ["map2.png", "map3.png"]) {
+        if (!(await adapter.exists(`attachments/${name}`))) await adapter.writeBinary(`attachments/${name}`, bytes);
+      }
       if (!app.vault.getAbstractFileByPath("Multi.md")) {
-        await app.vault.create("Multi.md", "---\nimage: map.png\n---\n# Multi\n\n![[map2.png]]\n");
+        await app.vault.create("Multi.md", "---\nimage: map.png\n---\n# Multi\n\n![[map2.png]]\n\n![[map3.png]]\n");
       }
     });
     await browser.waitUntil(() =>
@@ -216,7 +218,7 @@ describe("multi-image note picker", function () {
         const f = app.vault.getAbstractFileByPath("Multi.md");
         if (!f) return false;
         const c = app.metadataCache.getFileCache(f as never);
-        return (c?.embeds?.length ?? 0) >= 1 && !!(c?.frontmatter as any)?.image;
+        return (c?.embeds?.length ?? 0) >= 2 && !!(c?.frontmatter as any)?.image;
       }),
     );
     await browser.executeObsidian(async ({ app }) => {
@@ -232,6 +234,8 @@ describe("multi-image note picker", function () {
     rec.close();
   });
 
+  // Two embeds of one note: they used to share the label "Multi (embed)", so
+  // the second was refused as a duplicate.
   it("Add Image opens a menu and Add all commits every image", async function () {
     await browser.executeObsidian(({ app }) => {
       const panel = (app as any).workspace.getLeavesOfType("dm-control-panel")[0].view;
@@ -254,10 +258,10 @@ describe("multi-image note picker", function () {
 
     const sync = await rec.waitFor("image-layers-sync", {
       skip: before,
-      where: (m) => (m.payload.layers as unknown[]).length === 2,
+      where: (m) => (m.payload.layers as unknown[]).length === 3,
     });
     const labels = (sync.payload.layers as any[]).map((l) => l.label).sort();
-    expect(labels).toEqual(["Multi (embed)", "Multi (image)"]);
+    expect(labels).toEqual(["Multi (embed: map2.png)", "Multi (embed: map3.png)", "Multi (image: map.png)"]);
   });
 });
 
