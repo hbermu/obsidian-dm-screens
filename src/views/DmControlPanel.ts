@@ -1711,11 +1711,13 @@ export class DmControlPanel extends ItemView {
     }
   }
 
-  addImageLayer(label: string, dataUrl: string, noteType?: string, visible = true, source?: string) {
+  // Returns false when a layer with that label already exists, so a caller
+  // can tell the DM instead of claiming the image was added.
+  addImageLayer(label: string, dataUrl: string, noteType?: string, visible = true, source?: string): boolean {
     const exists = this.imageLayers.some(
       (l) => l.label.toLowerCase() === label.toLowerCase()
     );
-    if (exists) return;
+    if (exists) return false;
 
     // Load image to get natural dimensions, then size correctly
     const img = new Image();
@@ -1772,6 +1774,7 @@ export class DmControlPanel extends ItemView {
       this.broadcastAndRender();
     };
     img.src = dataUrl;
+    return true;
   }
 
   // ─── Per-Layer Fog of War ─────────────────────────────────────────
@@ -2148,6 +2151,12 @@ export class DmControlPanel extends ItemView {
     }
   }
 
+  private addNoteImageLayer(noteBasename: string, img: { label: string; path: string }, dataUrl: string, noteType?: string): void {
+    const label = noteImageLayerLabel(noteBasename, img.label);
+    if (this.addImageLayer(label, dataUrl, noteType, false, `vault:${img.path}`)) new Notice(`Added: ${img.label} (hidden)`);
+    else new Notice(`Already a layer: ${label}`);
+  }
+
   private async showImagePicker(evt: MouseEvent) {
     const activeFile = this.plugin.app.workspace.getActiveFile();
     if (!activeFile) {
@@ -2207,10 +2216,7 @@ export class DmControlPanel extends ItemView {
       if (images.length === 1) {
         const img = images[0];
         const dataUrl = await this.plugin.imageToDataUrl(img.path);
-        if (dataUrl) {
-          this.addImageLayer(`${activeFile.basename} (${img.source})`, dataUrl, noteType, false, `vault:${img.path}`);
-          new Notice(`Added: ${img.label} (hidden)`);
-        }
+        if (dataUrl) this.addNoteImageLayer(activeFile.basename, img, dataUrl, noteType);
       } else {
         void this.applyHydrusRef(hydrusActionable[0], false);
       }
@@ -2224,10 +2230,7 @@ export class DmControlPanel extends ItemView {
         item.setTitle(img.label);
         item.onClick(async () => {
           const dataUrl = await this.plugin.imageToDataUrl(img.path);
-          if (dataUrl) {
-            this.addImageLayer(`${activeFile.basename} (${img.source})`, dataUrl, noteType, false, `vault:${img.path}`);
-            new Notice(`Added: ${img.label} (hidden)`);
-          }
+          if (dataUrl) this.addNoteImageLayer(activeFile.basename, img, dataUrl, noteType);
         });
       });
     }
@@ -2254,13 +2257,11 @@ export class DmControlPanel extends ItemView {
           );
           let added = 0;
           dataUrls.forEach((dataUrl, i) => {
-            if (dataUrl) {
-              const img = images[i];
-              this.addImageLayer(`${activeFile.basename} (${img.source})`, dataUrl, noteType, false, `vault:${img.path}`);
-              added++;
-            }
+            const img = images[i];
+            if (dataUrl && this.addImageLayer(noteImageLayerLabel(activeFile.basename, img.label), dataUrl, noteType, false, `vault:${img.path}`)) added++;
           });
-          new Notice(`Added ${added} image${added > 1 ? "s" : ""} (hidden)`);
+          const skipped = images.length - added;
+          new Notice(`Added ${added} image${added === 1 ? "" : "s"} (hidden)${skipped > 0 ? `; ${skipped} already a layer or unreadable` : ""}`);
         });
       });
     }
@@ -2659,4 +2660,11 @@ export class DmControlPanel extends ItemView {
 
 export function isVideoBackgroundUrl(url: string): boolean {
   return /\.(mp4|webm|mov|ogv)(\?|$)/i.test(url);
+}
+
+// A note image's layer label names the file: labels must be unique (a second
+// layer with the same label is refused), and a note often embeds several
+// images, so "<note> (embed)" alone let only the first one in.
+export function noteImageLayerLabel(noteBasename: string, pickerLabel: string): string {
+  return `${noteBasename} (${pickerLabel})`;
 }

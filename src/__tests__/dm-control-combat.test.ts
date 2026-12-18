@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { DmControlPanel } from "../views/DmControlPanel";
+import { DmControlPanel, noteImageLayerLabel } from "../views/DmControlPanel";
 import { ReplayCache } from "../server";
 import { EmbeddedTransport } from "../transport/embedded";
 
@@ -177,10 +177,18 @@ describe("DmControlPanel.addImageLayer dedup", () => {
       } as any,
     ];
 
-    panel.addImageLayer("adult red dragon", "data:image/png;base64,Y", "monster", false);
+    expect(panel.addImageLayer("adult red dragon", "data:image/png;base64,Y", "monster", false)).toBe(false);
 
     expect(panel.imageLayers.length).toBe(1);
     expect(panel.imageLayers[0].dataUrl).toBe("data:image/png;base64,X");
+  });
+
+  it("gives each image of one note its own label, so a second embed is not refused", () => {
+    const first = noteImageLayerLabel("01-the-night-land", "embed: salvation-map.png");
+    const second = noteImageLayerLabel("01-the-night-land", "embed: hideout-map.png");
+    expect(first).toBe("01-the-night-land (embed: salvation-map.png)");
+    expect(second).not.toBe(first);
+    expect(noteImageLayerLabel("01-the-night-land", "embed: salvation-map.png")).toBe(first);
   });
 });
 
