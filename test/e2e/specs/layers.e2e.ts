@@ -26,7 +26,7 @@ describe("image layers from a real note", function () {
       where: (m) => (m.payload.layers as unknown[]).length === 1,
     });
     const layer = (sync.payload.layers as Record<string, unknown>[])[0];
-    expect(layer.label).toBe("Home (embed)");
+    expect(layer.label).toBe("Home (embed: map.png)");
     expect(layer.visible).toBe(false);
     const dataUrl = layer.dataUrl as string;
     expect(dataUrl.startsWith("data:image/png;base64,")).toBe(true);
